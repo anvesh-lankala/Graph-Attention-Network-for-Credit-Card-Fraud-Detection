@@ -63,6 +63,8 @@ Graph-Attention-Network-for-Credit-Card-Fraud-Detection/
 ├── docs/
 │   ├── project_report.pdf                           # written project report
 │   └── project_presentation.pptx                    # project presentation (NIT Agartala, 6 Apr 2026)
+├── assets/
+│   └── repository_diagram.png                       # how the notebooks, pipeline, models and outputs connect
 ├── requirements.txt
 ├── LICENSE                                          # MIT
 └── README.md
@@ -71,6 +73,19 @@ Graph-Attention-Network-for-Credit-Card-Fraud-Detection/
 - **Notebook 01** is the step-by-step version with explanations for every stage, for reading and re-running. It also includes an optional export of the graphs to Gephi and a confusion matrix at a fixed example threshold.
 - **Notebook 02** is the same pipeline as it was actually run on a Colab T4 GPU, with every output saved. All numbers below come from it.
 - **`examples/gcn_cora_from_scratch.ipynb`** is not part of the fraud experiment. It is a reference for writing GNN/GCN code: a two-layer GCN built from scratch (its own graph convolution layer and symmetric adjacency normalisation) for semi-supervised node classification on the Cora citation graph. It reaches 81.5% test accuracy.
+
+### How the pieces fit together
+
+<p align="center">
+  <img src="assets/repository_diagram.png" alt="Repository diagram: notebooks, data and graph pipeline, models, and evaluation outputs" width="650">
+</p>
+
+The diagram reads top to bottom:
+
+1. **Notebook entry points (blue).** You start from either notebook. Both run the same pipeline; 01 is the annotated version to run from scratch, 02 is the executed run with saved outputs.
+2. **Data and graph pipeline (yellow).** The Kaggle transactions are cleaned and turned into 49 features, split by year (2022 / 2023 / 2024), turned into one graph per year by linking same-account transactions within 168 hours, and given a temporal decay weight on every edge. These stages are described in [Methodology](#methodology).
+3. **Models and training (green).** The two-layer GATv2 uses the graph and its decay weights; the MLP baseline uses only the node features from the split. The GCN Cora example sits beside them as a stand-alone reference for GNN code and does not use the fraud data.
+4. **Evaluation and reporting (red).** Both models are evaluated on the unseen 2024 graph, which produces the numbers in [`results/metrics.csv`](results/metrics.csv) and the figures in [`results/figures/`](results/figures). The dotted line is the optional Gephi export in notebook 01, which writes the graphs to CSV for visual exploration.
 
 ## Dataset
 
