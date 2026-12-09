@@ -1,458 +1,267 @@
-# Financial Fraud Detection using Graph Neural Networks (GATv2)
+# Graph Attention Network for Credit Card Fraud Detection
 
-> **Supervised Node Classification with Temporal Decay-Weighted Graph Attention Networks**
----
+A GATv2 graph attention network with **temporal decay edge weights** that classifies card and payment transactions as fraudulent or genuine. It is trained on a 2022 transaction graph and tested on an unseen 2024 graph of 333,915 transactions. On 2024 it reaches **ROC-AUC 0.975** and catches **86.8% of frauds** at the default threshold.
 
-## Table of Contents
+![Test results on the 2024 graph](results/figures/test_results_2024.png)
 
-1. [Project Overview](#1-project-overview)
-2. [Motivation and Problem Statement](#2-motivation-and-problem-statement)
-3. [Dataset](#3-dataset)
-4. [Prerequisites](#4-prerequisites)
-5. [Installation and Setup](#5-installation-and-setup)
-6. [Project Architecture](#6-project-architecture)
-7. [Methodology](#7-methodology)
-   - [Graph Construction](#71-graph-construction)
-   - [Feature Engineering](#72-feature-engineering)
-   - [Temporal Decay Formulations](#73-temporal-decay-formulations)
-   - [Model Architecture (GATv2)](#74-model-architecture-gatv2)
-   - [Baseline: MLP](#75-baseline-mlp)
-   - [Class Imbalance Strategy](#76-class-imbalance-strategy)
-8. [Training Pipeline](#8-training-pipeline)
-9. [Evaluation](#9-evaluation)
-10. [Results and Analysis](#10-results-and-analysis)
-11. [Repository Structure](#11-repository-structure)
-12. [References](#13-references)
+## Contents
 
----
+1. [Problem statement](#problem-statement)
+2. [Motivation and background](#motivation-and-background)
+3. [Repository layout](#repository-layout)
+4. [Dataset](#dataset)
+5. [Methodology](#methodology)
+6. [Results](#results)
+7. [Discussion](#discussion)
+8. [Limitations](#limitations)
+9. [Conclusion](#conclusion)
+10. [Future work](#future-work)
+11. [Quickstart](#quickstart)
+12. [Citation](#citation)
+13. [References](#references)
 
-## 1. Project Overview
+## Problem statement
 
-This project formulates **credit card and payment fraud detection as a supervised node classification task** using Graph Neural Networks (GNNs). Rather than treating each financial transaction in isolation — the conventional approach of models like XGBoost — we represent transactions as nodes in a graph where edges encode shared account relationships and temporal proximity. This allows the model to learn from the **topological and relational structure** of fraudulent activity.
+Given a stream of card and digital payment transactions, decide for each transaction whether it is fraudulent. We frame this as **supervised binary node classification on a transaction graph**:
 
-We propose an enhanced **Graph Attention Network v2 (GATv2)** architecture that fuses multi-headed dynamic attention with three variants of **temporal decay weighting** (Linear, Exponential, and Piecewise/Step). The model is benchmarked against a standard Multi-Layer Perceptron (MLP) baseline to demonstrate the necessity of spatial and temporal graph modeling in isolating sophisticated fraud clusters.
+- every transaction is a node with 49 features;
+- two transactions are linked if they come from the same account within 7 days;
+- each link carries a weight that decays with the time between the two transactions.
 
-**Key contributions:**
+The model must generalise forward in time. It is trained on 2022, tuned on 2023 and tested on 2024, and each year is a separate graph, so the test transactions are never seen during training (an inductive setting). Fraud is rare (1.71% of transactions, about 57 normal for every fraud), so accuracy is meaningless and the work is judged on precision, recall, F1 and ROC-AUC for the fraud class.
 
-- A transaction graph construction methodology linking nodes via shared `account_id` within a configurable time window.
-- Three distinct temporal decay kernels integrated as edge attributes into the GATv2 message-passing framework.
-- A cost-sensitive learning strategy using Focal Loss to handle extreme class imbalance (1.71% fraud rate).
-- Comprehensive t-SNE embedding visualizations to qualitatively assess class separation learned by each model variant.
+The project asks three questions:
 
----
+1. Does adding relational graph structure help over a model that sees each transaction alone?
+2. Which temporal decay function (exponential, linear or step) works best as an edge weight?
+3. How should a 57:1 class imbalance be handled in training and at decision time?
 
-## 2. Motivation and Problem Statement
+## Motivation and background
 
-### Why Graph Neural Networks for Fraud Detection?
+**Why graphs for fraud.** Standard fraud models such as XGBoost or rule engines score each transaction independently. Organised fraud is relational. Fraud rings share devices, IP addresses and accounts, stolen cards are used in rapid bursts, and account takeovers produce sudden high-value sequences from unfamiliar devices. A graph lets a model look at a transaction together with the transactions around it.
 
-Traditional machine learning pipelines for fraud detection treat each transaction as an independent, tabular data point. This design fundamentally fails to capture the **organized, relational nature** of modern financial fraud, which often manifests as:
+**Graph neural networks.** Images and text sit on regular grids or sequences. Graphs have no fixed ordering, no reference point and a variable number of neighbours per node, so ordinary CNNs and RNNs do not apply. Graph neural networks learn node embeddings through **message passing**: each layer computes messages from neighbours, aggregates them, and updates the node's representation, so `Z = f(X, A | W)` uses both the feature matrix X and the adjacency A. Stacking k layers lets a node see its k-hop neighbourhood; two layers are used here, which keeps over-smoothing in check.
 
-- **Fraud rings**: Groups of accounts sharing device IDs, IP addresses, or email addresses to commit coordinated fraud.
-- **Velocity patterns**: Rapid sequences of transactions across linked accounts within short time windows.
-- **Temporal clustering**: Fraudulent transactions that peak during off-hours (e.g., 00:00–05:00) and exhibit distinct time-delta distributions between related nodes.
+**From GCN to GAT to GATv2.** A Graph Convolutional Network (GCN) averages neighbour features with fixed weights set by node degrees, and relies on homophily, the tendency of linked nodes to be alike. A Graph Attention Network (GAT) instead learns an attention weight for each neighbour, so important neighbours count more. GAT's attention is *static*: the ranking of neighbours is the same for every query node. **GATv2** fixes this by applying the non-linearity before the attention vector, which gives *dynamic* attention that depends on the query node. Multi-head attention (4 heads here) stabilises learning.
 
-By modeling the transaction dataset as a graph `G = (V, E)`, we enable the model to perform **neighborhood aggregation** — learning not just from a transaction's own features, but from the behavioral context of all transactions linked to the same account. The GATv2 attention mechanism then learns to **weight these neighbors dynamically**, prioritizing the most suspicious and temporally relevant connections.
+**Why temporal decay.** Fraud is frantic: a fraudster tends to spend quickly. Two transactions minutes apart on the same account say more about each other than two transactions six days apart. Encoding the time gap as a decaying edge weight lets attention favour recent neighbours, and when the weight is near zero the model falls back on the node's own features.
 
-### Research Questions
+**Where this fits.** Fraud detection runs in three phases: real-time authorisation (milliseconds, typically XGBoost or rules), post-authorisation review of recorded transactions, and manual investigation after losses. This project targets the **post-authorisation** phase, where a graph model has time to look at neighbourhoods and where catching more fraud (recall) matters more than a few extra alerts.
 
-1. Does incorporating relational graph structure outperform feature-only tabular models for fraud detection?
-2. Which temporal decay formulation (Linear, Exponential, or Step) produces the best class separation in learned embeddings?
-3. How can cost-sensitive learning be effectively applied to handle a 57:1 class imbalance at inference time?
-
----
-
-## 3. Dataset
-
-**Source:** [Fraud Detection — 1M Transactions, 7 Fraud Types](https://www.kaggle.com/datasets/sergionefedov/fraud-detection-1m-transactions-7-fraud-types) by Sergey Nefedov (Kaggle)
-
-| Property | Detail |
-|---|---|
-| Size | ~1 Million transactions |
-| Time Span | 2022 – 2024 |
-| Fraud Rate | **1.71%** (approximately 17,100 fraudulent transactions) |
-| Fraud Types | 7 distinct behavioral patterns |
-| Generation Method | Probabilistic synthetic model mirroring production environments |
-
-### Fraud Behavioral Signatures
-
-| Pattern | Description |
-|---|---|
-| **Temporal Skew** | Fraud peaks 2× during the 00:00–05:00 window (night-time concentration) |
-| **Topological Clusters** | 200 organized fraud rings sharing Device/IP/Email nodes |
-| **Cross-Feature Interaction** | Correlated velocity, amount ratios, and IP risk scores |
-| **Class Imbalance** | Strict 1.71% minority class ratio (~57:1 normal-to-fraud) |
-
-### Train / Validation / Test Split
-
-The dataset is split **chronologically by year** to simulate real-world temporal generalization — the model is always predicting the future, never the past.
-
-| Split | Year | Usage |
-|---|---|---|
-| Train | 2022 | Model parameter optimization |
-| Validation | 2023 | Hyperparameter tuning & early stopping |
-| Test | 2024 | Final, held-out evaluation |
-
----
-
-## 4. Prerequisites
-
-A working understanding of the following concepts is recommended before engaging with this codebase:
-
-- **Deep Learning**: Backpropagation, gradient descent, loss functions (BCE, Focal Loss)
-- **Graph Theory**: Adjacency representation, node/edge attributes, message passing
-- **Attention Mechanisms**: Scaled dot-product attention, multi-head attention
-- **GNN Fundamentals**: Graph Convolutional Networks (GCN), Graph Attention Networks (GAT, GATv2)
-- **Dimensionality Reduction**: t-SNE for high-dimensional embedding visualization
-- **Evaluation Metrics for Imbalanced Datasets**: AUPRC, F1-Score, Precision-Recall curves (accuracy is not informative here)
-
----
-
-## 5. Installation and Setup
-
-### Environment
-
-Python 3.10+ with a CUDA-enabled GPU is strongly recommended. The graph construction step is memory-intensive for 1M+ transaction graphs.
-
-```bash
-# Clone the repository
-git clone https://github.com/anusa-saha/Graph_Neural_Network_Project.git
-cd Graph_Neural_Network
-```
-
-### Core Dependencies
-
-```bash
-# Install PyTorch (adjust CUDA version to match your environment)
-pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu118
-
-# Install PyTorch Geometric and sparse ops (must match your PyTorch version)
-pip install pyg_lib torch-scatter torch-sparse \
-    -f https://data.pyg.org/whl/torch-$(python -c "import torch; print(torch.__version__)").html
-pip install git+https://github.com/pyg-team/pytorch_geometric.git
-
-# Install remaining dependencies
-pip install pandas numpy scikit-learn matplotlib seaborn networkx
-```
-
-### Software Stack
-
-| Category | Libraries / Frameworks |
-|---|---|
-| Core Deep Learning | PyTorch (v2.x), CUDA 11.8+ |
-| Graph Framework | PyTorch Geometric (PyG), NetworkX |
-| Preprocessing | Scikit-Learn (RobustScaler), Pandas, NumPy |
-| Visualization | Matplotlib, Seaborn, t-SNE |
-| Metrics | F1-Score, AUPRC, ROC-AUC, Precision/Recall |
-
-### Dataset Download (Kaggle API)
-
-```python
-# Configure Kaggle credentials (Colab environment shown)
-import os
-os.environ['KAGGLE_USERNAME'] = 'your_kaggle_username'
-os.environ['KAGGLE_KEY'] = 'your_kaggle_api_key'
-
-# Download and extract
-os.system('kaggle datasets download -d sergionefedov/fraud-detection-1m-transactions-7-fraud-types')
-os.system('unzip fraud-detection-1m-transactions-7-fraud-types.zip')
-```
-
----
-
-## 6. Project Architecture
+## Repository layout
 
 ```
-Graph_Neural_Network/
-│
-├── financial_fraud_detection_using_gnn.ipynb   # Main experiment notebook
-├── project_report.pdf                          # Full project report
-│
-├── models/
-│   ├── best_model.pt           # Best GATv2 checkpoint (Exponential decay)
-│   ├── best_linear_model.pt    # Best GATv2 checkpoint (Linear decay)
-│   └── best_step_model.pt      # Best GATv2 checkpoint (Step decay)
-│
+Graph-Attention-Network-for-Credit-Card-Fraud-Detection/
+├── notebooks/
+│   ├── 01_gatv2_fraud_detection_walkthrough.ipynb   # annotated pipeline, outputs cleared, run from scratch
+│   └── 02_gatv2_fraud_detection_experiments.ipynb   # the executed run with all outputs and figures
+├── examples/
+│   └── gcn_cora_from_scratch.ipynb                  # example: building a GCN from scratch on Cora
+├── results/
+│   ├── metrics.csv                                  # numbers reported in this README
+│   └── figures/                                     # figures used in this README
+├── docs/
+│   ├── project_report.pdf                           # written project report
+│   └── project_presentation.pptx                    # project presentation (NIT Agartala, 6 Apr 2026)
+├── requirements.txt
+├── LICENSE                                          # MIT
 └── README.md
 ```
 
-The entire experimental pipeline is contained in a single, fully documented Jupyter Notebook structured as follows:
+- **Notebook 01** is the step-by-step version with explanations for every stage, for reading and re-running. It also includes an optional export of the graphs to Gephi and a confusion matrix at a fixed example threshold.
+- **Notebook 02** is the same pipeline as it was actually run on a Colab T4 GPU, with every output saved. All numbers below come from it.
+- **`examples/gcn_cora_from_scratch.ipynb`** is not part of the fraud experiment. It is a reference for writing GNN/GCN code: a two-layer GCN built from scratch (its own graph convolution layer and symmetric adjacency normalisation) for semi-supervised node classification on the Cora citation graph. It reaches 81.5% test accuracy.
 
-1. **Environment Setup** → package installation, GPU configuration
-2. **Dataset Ingestion** → Kaggle download, EDA, cleaning
-3. **Feature Engineering** → cyclical encoding, log transforms, RobustScaler
-4. **Graph Construction** → edge building, temporal weight computation, PyG packaging
-5. **Model Definition** → GATv2 (three decay variants) and MLP baseline
-6. **Training & Early Stopping** → Focal Loss, AdamW, patience-based stopping
-7. **Threshold Optimization** → Precision-Recall curve analysis
-8. **t-SNE Visualization** → balanced and imbalanced embedding plots
+## Dataset
 
----
+[Fraud Detection: 1M Transactions, 7 Fraud Types](https://www.kaggle.com/datasets/sergionefedov/fraud-detection-1m-transactions-7-fraud-types) by Sergey Nefedov (Kaggle, Apache 2.0). It is a synthetic dataset built with a probabilistic model of real fraud operations.
 
-## 7. Methodology
-
-### 7.1 Graph Construction
-
-The dataset is modeled as an **undirected graph** `G = (V, E)` where:
-
-- **Nodes** `V`: Each transaction is a node with a feature vector `x ∈ ℝ^F`.
-- **Edges** `E`: An edge `e_ij` is instantiated between transactions `i` and `j` if they share a common `account_id` **and** their absolute time difference `|t_i - t_j|` falls within a configurable temporal window (default: `168 hours = 7 days`).
-
-This construction directly captures **organized fraud ring patterns**, where accounts transacting together are prime candidates for shared fraudulent behavior.
-
-```python
-def transaction_graph(df, window=168, lambda_val=0.1):
-    # Self-join on account_id to find all transaction pairs
-    df_edges = df[['node_id', 'account_id', 'timestamp']].merge(
-        df[['node_id', 'account_id', 'timestamp']],
-        on='account_id', suffixes=('_src', '_dst')
-    )
-    # Apply temporal window filter and remove self-loops
-    time_diff = (df_edges['timestamp_dst'] - df_edges['timestamp_src']).dt.total_seconds() / 3600.0
-    mask = (time_diff.abs() <= window) & (df_edges['node_id_src'] != df_edges['node_id_dst'])
-    ...
-```
-
-Three separate `PyG Data` objects are constructed per split (train/val/test), one for each decay variant.
-
-### 7.2 Feature Engineering
-
-Raw features undergo the following transformations before being packed as node features:
-
-**Log1p Transformation** (applied before scaling to reduce right-skew):
-- `amount`, `credit_limit`, `velocity_1h`, `time_since_last_s`, `amount_vs_avg_ratio`
-
-**RobustScaler** (fit only on the 2022 training split, applied to all splits):
-- Robust to outliers; uses the interquartile range. Separate scalers are maintained for each feature family to prevent data leakage.
-
-**Cyclical Encoding** (for time-of-day and day-of-week periodicity):
-
-```python
-# Micro-seasonality: hour of day
-dataset['hour_sin'] = np.sin(2 * np.pi * dataset['timestamp'].dt.hour / 24.0)
-dataset['hour_cos'] = np.cos(2 * np.pi * dataset['timestamp'].dt.hour / 24.0)
-
-# Macro-seasonality: month of year
-dataset['month_sin'] = np.sin(2 * np.pi * dataset['timestamp'].dt.month / 12.0)
-dataset['month_cos'] = np.cos(2 * np.pi * dataset['timestamp'].dt.month / 12.0)
-```
-
-**One-Hot Encoding**: Applied to `device_type`, `merchant_category`, and `merchant_country`.
-
-**IP Risk Score**: Normalized to `[0, 1]` by dividing by 100.
-
-### 7.3 Temporal Decay Formulations
-
-A core contribution of this work is the integration of temporal context into the GATv2 attention mechanism via **edge attributes**. Given the time delta between two connected transactions `Δt_ij = |t_i - t_j|` (in hours), three decay kernels are evaluated:
-
-**1. Linear Decay** — enforces a hard cutoff at the temporal window `T`:
-
-$$w_{\text{linear}} = \max\left(0,\ 1 - \frac{\Delta t_{ij}}{T}\right)$$
-
-**2. Exponential Decay** — smooth, continuous decay controlled by rate `λ`:
-
-$$w_{\text{exp}} = e^{-\lambda \cdot \Delta t_{ij}}$$
-
-**3. Piecewise (Step) Decay** — discrete, categorized relevance based on hourly thresholds:
-
-$$w_{\text{step}} = \begin{cases} 1.00 & \text{if } \Delta t_{ij} \leq 24 \\ 0.75 & \text{if } 24 < \Delta t_{ij} \leq 72 \\ 0.50 & \text{if } 72 < \Delta t_{ij} \leq 120 \\ 0.25 & \text{if } \Delta t_{ij} > 120 \end{cases}$$
-
-These weights are passed as scalar edge attributes (`edge_attr`, shape `[num_edges, 1]`) into the GATv2 convolution layers, where they modulate the attention coefficient computation.
-
-### 7.4 Model Architecture (GATv2)
-
-The proposed model addresses the **static attention** limitation of the original GAT (Veličković et al., 2018), where attention scores are decoupled from the query node's representation. GATv2 (Brody et al., 2022) resolves this with a dynamic attention mechanism.
-
-**Fused Temporal Attention Coefficient:**
-
-$$e_{ij} = \vec{a}^T \text{LeakyReLU}\left(\mathbf{W}[h_i \| h_j]\right) + \phi(w_{ij})$$
-
-Where:
-- `[· ∥ ·]` denotes vector concatenation.
-- `W ∈ ℝ^{d'×2d}` is the learnable linear transformation.
-- `ā ∈ ℝ^{d'}` is the dynamic attention vector (per-node ranking, unlike GAT's global ranking).
-- `φ(w_ij)` is the temporal bias derived from the decay weight, applied additively to prioritize recent edges.
-
-**Softmax normalization** across each node's neighborhood:
-
-$$\alpha_{ij} = \frac{\exp(e_{ij})}{\sum_{k \in \mathcal{N}_i} \exp(e_{ik})}$$
-
-**Layer Summary:**
-
-| Layer | Operation | Input Dim | Output Dim | Notes |
-|---|---|---|---|---|
-| GATv2Conv 1 | Multi-head attention | `F_in` | `16 × 4 = 64` | 4 heads, `concat=True` |
-| ELU | Activation | 64 | 64 | — |
-| Dropout | Regularization | 64 | 64 | `p = 0.3` |
-| GATv2Conv 2 | Single-head attention | 64 | 16 | 1 head, `concat=False` |
-| ELU | Activation | 16 | 16 | — |
-| Linear (out) | Projection | 16 | 1 | Logit output |
-
-### 7.5 Baseline: MLP
-
-A standard Multi-Layer Perceptron is trained on the same node features **without any graph structure** (no `edge_index`, no `edge_attr`). This serves as the ablation baseline to quantify the gain from relational modeling.
-
-**FraudMLP Architecture:**
-
-| Layer | Operation | Input Dim | Output Dim | Activation |
-|---|---|---|---|---|
-| fc1 | Linear | `num_features` | 64 | ELU |
-| Dropout | Regularization | 64 | 64 | `p = 0.3` |
-| fc2 | Linear | 64 | 16 | ELU |
-| out | Linear | 16 | 1 | None (Logit) |
-
-The bottleneck dimension of 16 matches the GATv2 hidden layer size, enabling a fair comparison of 16-dimensional t-SNE embeddings.
-
-### 7.6 Class Imbalance Strategy
-
-With a fraud rate of only 1.71% (~57:1 normal-to-fraud ratio), naive binary cross-entropy loss will cause the model to trivially predict all transactions as normal and achieve 98.29% accuracy while detecting zero fraud.
-
-Two strategies are employed:
-
-**Focal Loss** — down-weights the contribution of easy (well-classified) examples and focuses training on hard negatives. This is critical for the GATv2 which processes all nodes in a single forward pass:
-
-$$\mathcal{L}_{\text{focal}} = -\alpha_t (1 - p_t)^\gamma \log(p_t)$$
-
-**Threshold Optimization at Inference** — rather than using the default 0.5 threshold, the optimal decision boundary is determined via the Precision-Recall curve on the validation set:
-
-```python
-precision, recall, thresholds = precision_recall_curve(y_true, probs)
-f1_scores = 2 * (precision * recall) / (precision + recall + 1e-8)
-best_thresh = thresholds[np.argmax(f1_scores)]
-```
-
-This allows the model to trade precision for recall at a calibrated operating point suited to the cost structure of fraud detection.
-
----
-
-## 8. Training Pipeline
-
-**Optimizer:** AdamW (`lr=1e-3`, `weight_decay=1e-4`)
-
-**Early Stopping:** Patience-based stopping monitors validation F1-score. Training halts if no improvement is observed for 20 consecutive epochs. The best model checkpoint is saved to disk.
-
-**Epochs:** Up to 100 (GATv2 variants), up to 150 (MLP baseline).
-
-**Training loop sketch:**
-
-```python
-for epoch in range(1, 101):
-    model.train()
-    optimizer.zero_grad()
-    out = model(data_train.x, data_train.edge_index, data_train.edge_attr)
-    loss = criterion(out, data_train.y)   # Focal Loss
-    loss.backward()
-    optimizer.step()
-
-    val_metrics = evaluate(model, data_val)
-    early_stopper(val_metrics['f1'])
-
-    if val_metrics['f1'] > best_val_f1:
-        torch.save(model.state_dict(), 'best_model.pt')
-
-    if early_stopper.early_stop:
-        break
-```
-
-Three fully independent training runs are executed — one per temporal decay variant — each with a fresh model initialization and optimizer state.
-
----
-
-## 9. Evaluation
-
-All final evaluation is performed on the **2024 held-out test set** using the threshold optimized on the validation set.
-
-**Primary Metrics** (appropriate for imbalanced classification):
-
-| Metric | Rationale |
+| Property | Value |
 |---|---|
-| **F1-Score (Fraud class)** | Harmonic mean of precision and recall; primary optimization target |
-| **AUPRC** | Area under the Precision-Recall Curve; preferred over ROC-AUC when classes are heavily imbalanced |
-| **ROC-AUC** | Complementary ranking metric |
-| **Precision / Recall** | Explicit trade-off characterization |
+| Transactions | 1,000,000 (2022 to 2024) |
+| Fraudulent | 17,143 (1.71%) |
+| Fraud types | card-not-present, account takeover, card-present stolen, friendly fraud, ATM fraud, money laundering, identity theft |
+| Built-in patterns | 2× fraud at 00:00 to 05:00, 200 fraud rings sharing devices, IPs and emails, correlated velocity, amount and IP-risk signals |
 
-**Qualitative Evaluation — t-SNE Visualization:**
+Only `transactions.csv` is used. The other four files (account profiles, fraud patterns, network edges, time-series statistics) are not needed.
 
-Intermediate 16-dimensional hidden embeddings (output of GATv2 Layer 2 / MLP fc2) are extracted and projected to 2D using t-SNE. Two visualization regimes are compared for each model:
+| Split | Year | Nodes | Edges | Frauds |
+|---|---|---|---|---|
+| Train | 2022 | 333,723 | 136,528 | 5,761 |
+| Validation | 2023 | 332,362 | 135,420 | not printed |
+| Test | 2024 | 333,915 | 136,956 | 5,725 |
 
-- **Balanced (50/50)**: 2,500 fraud + 2,500 normal nodes, sampled from the test set.
-- **Natural Imbalance**: 10,000 nodes sampled with the real ~57:1 ratio.
+## Methodology
 
-Clear spatial separation between the fraud (teal) and normal (grey) clusters in the t-SNE plots serves as qualitative evidence that the model has learned meaningful latent representations of fraudulent behavior.
-
----
-
-## 10. Results and Analysis
-
-### t-SNE Embedding Comparisons
-
-The t-SNE visualizations reveal a consistent pattern across all GATv2 variants: the model learns to form a **compact, spatially coherent fraud cluster** that is clearly separated from the normal transaction mass. This separation is most pronounced in the exponential decay variant.
-
-| Model Variant | Balanced Separation | Natural Imbalance Separation | Key Observation |
-|---|---|---|---|
-| **GATv2 + Linear Decay** | Strong | Moderate | Clean boundary; fraud forms a distinct lobe |
-| **GATv2 + Exponential Decay** | Strongest | Strongest | Tightest fraud cluster; best inter-class distance |
-| **GATv2 + Step Decay** | Strong | Good | Slightly more diffuse than exponential |
-| **MLP Baseline** | Weakest | Weakest | Fraud and normal nodes remain significantly intermixed; no clear boundary |
-
-### Key Findings
-
-**Graph structure matters critically.** The MLP baseline, despite having access to the same node features, fails to achieve the class separation of any GATv2 variant. This empirically validates the hypothesis that relational, topological information is essential for fraud ring detection.
-
-**Temporal decay improves representation quality.** All three decay formulations outperform a baseline GATv2 trained without temporal edge attributes. The model learns to discount stale transaction history and focus attention on recent, behaviorally similar neighbors.
-
-**Exponential decay is the most effective kernel.** Its smooth, continuous nature provides the most informative gradient signal for the attention mechanism, enabling tighter within-class clustering in the latent space.
-
-**Extreme class imbalance remains a persistent challenge.** Even with Focal Loss and threshold optimization, the natural 57:1 imbalance in the test set makes achieving simultaneously high precision and high recall difficult. This is an open problem inherent to production fraud datasets.
-
----
-
-## 11. Repository Structure
-
-```
-.
-├── financial_fraud_detection_using_gnn.ipynb
-│   ├── Section 1:  Package Installation & GPU Setup
-│   ├── Section 2:  Dataset Download (Kaggle API)
-│   ├── Section 3:  EDA & Statistical Analysis
-│   ├── Section 4:  Feature Engineering
-│   │               ├── Log1p Transforms
-│   │               ├── RobustScaler (fit on train only)
-│   │               └── Cyclical Time Encoding
-│   ├── Section 5:  Graph Construction
-│   │               ├── Self-join on account_id
-│   │               ├── Temporal window filter (168h)
-│   │               ├── Linear / Exponential / Step decay edge attrs
-│   │               └── PyG Data packaging
-│   ├── Section 6:  t-SNE (Raw Data Baseline)
-│   ├── Section 7:  GATv2 Model Definition
-│   ├── Section 8:  Cost-Sensitive Loss & Class Weighting
-│   ├── Section 9:  Training — Exponential Decay GATv2
-│   ├── Section 10: Threshold Optimization (Precision-Recall Curve)
-│   ├── Section 11: Training — Linear Decay GATv2
-│   ├── Section 12: Training — Step Decay GATv2
-│   ├── Section 13: MLP Baseline Training
-│   └── Section 14: t-SNE Visualization (All Models — Balanced & Imbalanced)
-│
-└── project_report.pdf   # Full project report
+```mermaid
+flowchart LR
+    A[transactions.csv<br/>1M rows, 1.71% fraud] --> B[Cleaning and<br/>feature engineering]
+    B --> C[Chronological split<br/>2022 / 2023 / 2024]
+    C --> D[One graph per year<br/>same account within 168 h]
+    D --> E[Temporal decay weight<br/>per edge]
+    E --> F[2-layer GATv2]
+    C --> G[MLP baseline<br/>no edges]
+    F --> H[Evaluation on 2024]
+    G --> H
 ```
 
----
+### 1. Cleaning and feature engineering
 
+- **Dropped:** `transaction_id`, `mcc_code` (duplicates merchant category), `hour_of_day` and `day_of_week` (replaced by cyclical features), and `fraud_pattern` (it names the fraud type, so it would leak the label).
+- **One-hot encoded:** device type (5), merchant category (14), merchant country (11).
+- **Time features:** `time_elapsed_hours` since 1 Jan 2022, plus sine and cosine encodings of hour of day, day of week and month, so that 23:00 sits next to 00:00 and December next to January.
+- **Skew and scale:** `log1p` on amount, credit limit, 1-hour velocity, time since last transaction and amount-vs-average ratio, then `RobustScaler` (median and IQR, robust to outliers). Each scaler is fit on 2022 only and applied to all years, which avoids leakage from the future.
+- **IP risk score** divided by 100 into [0, 1].
 
-## 12. References
+The result is a 49-dimensional feature vector per transaction.
 
-[1] P. Veličković, G. Cucurull, A. Casanova, A. Romero, P. Liò, and Y. Bengio, "Graph Attention Networks," *International Conference on Learning Representations (ICLR)*, 2018.
+### 2. Graph construction
 
-[2] S. Brody, U. Alon, and E. Yahav, "How Attentive are Graph Attention Networks?" *International Conference on Learning Representations (ICLR)*, 2022.
+For each year, a self-join on `account_id` links every pair of transactions from the same account whose timestamps are at most 168 hours (7 days) apart, excluding self-pairs. Edges are stored in both directions, giving an undirected graph. The three yearly graphs are built independently.
 
-[3] M. Fey and J. E. Lenssen, "Fast Graph Representation Learning with PyTorch Geometric," *ICLR Workshop on Representation Learning on Graphs and Manifolds*, 2019.
+### 3. Temporal decay weights
 
-[4] L. van der Maaten and G. Hinton, "Visualizing Data using t-SNE," *Journal of Machine Learning Research*, vol. 9, pp. 2579–2605, 2008.
+For an edge with time gap Δt in hours, three weightings are computed and each is tried in a separate experiment:
 
-[5] D. Cheng, Y. Zou, S. Xiang, and C. Jiang, "Graph Neural Networks for Financial Fraud Detection: A Review," *arXiv preprint arXiv:2411.05815*, 2024.
+| Decay | Formula | Idea |
+|---|---|---|
+| Exponential | `w = exp(-λ·Δt)`, λ = 0.1 | smooth, fast fall-off |
+| Linear | `w = max(0, 1 - Δt / 168)` | proportional to remaining time in the window |
+| Step | 1.0 if Δt ≤ 24 h, 0.75 if ≤ 72 h, 0.5 if ≤ 120 h, else 0.25 | business-rule buckets |
 
-[6] S. Nefedov, "Fraud Detection — 1M Transactions, 7 Fraud Types," Kaggle Dataset, 2024. Available: https://www.kaggle.com/datasets/sergionefedov/fraud-detection-1m-transactions-7-fraud-types
+The weight is packaged as a one-dimensional edge attribute in a PyTorch Geometric `Data` object.
 
----
+### 4. Model: GATv2 with edge weights
 
-*For questions, issues, or collaboration inquiries, please open a GitHub Issue or reach out via the repository.*
+```
+GATv2Conv(49 → 16, heads=4, edge_dim=1)   → 64 features
+ELU → Dropout(0.3)
+GATv2Conv(64 → 16, heads=1, edge_dim=1)   → 16 features
+ELU
+Linear(16 → 1)                            → fraud logit
+```
+
+With `edge_dim=1`, `GATv2Conv` projects the decay weight and adds it inside the attention score, so the attention coefficient for neighbour j of node i is
+
+```
+e_ij = aᵀ · LeakyReLU(W_s h_i + W_t h_j + W_e w_ij)
+α_ij = softmax over neighbours j of e_ij
+```
+
+### 5. Baseline: MLP without the graph
+
+`Linear(49 → 64) → ELU → Dropout(0.3) → Linear(64 → 16) → ELU → Linear(16 → 1)`. It has the same widths as the GATv2 and the same 16-dimensional bottleneck, but never sees edges, so it isolates the contribution of the graph.
+
+### 6. Class imbalance
+
+Training uses `BCEWithLogitsLoss` with `pos_weight = 327,962 / 5,761 = 56.93`, so missing a fraud costs about 57 times as much as a false alarm. The notebooks also sweep the decision threshold along the precision-recall curve to show the trade-off.
+
+### 7. Training and evaluation
+
+- Full-batch training on each yearly graph, AdamW (learning rate 1e-3, weight decay 1e-4).
+- Early stopping on validation F1 with patience 20, keeping the best checkpoint.
+- Epoch budgets: 200 for exponential, 100 for linear and step, 150 for the MLP.
+- Metrics on 2024: precision, recall, F1 and ROC-AUC for the fraud class, a confusion matrix, and t-SNE projections of the 16-dimensional hidden layer (2,500 fraud + 2,500 normal, and 10,000 at the natural ratio).
+
+## Results
+
+All numbers come from the saved outputs of [notebook 02](notebooks/02_gatv2_fraud_detection_experiments.ipynb) (one run, no fixed seed) and are also in [`results/metrics.csv`](results/metrics.csv).
+
+| Model | Epochs | Best validation F1 (2023, threshold 0.5) | Test ROC-AUC (2024) | Test precision / recall / F1 (threshold 0.5) |
+|---|---|---|---|---|
+| GATv2 + exponential decay | 200 | 0.363 | **0.975** | 0.279 / **0.868** / 0.422 |
+| GATv2 + linear decay | 100 | 0.293 | – | – |
+| GATv2 + step decay | 100 | 0.314 | – | – |
+| MLP, no graph | 150 | **0.382** | – | – |
+
+- **Detection on 2024 (exponential model, threshold 0.5):** 4,971 of 5,725 frauds caught (86.8% recall), and 12,841 of 328,190 normal transactions flagged (3.9% false-positive rate).
+- **Learning curve:** validation ROC-AUC rose from 0.24 at epoch 1 to 0.976 at epoch 200, and validation F1 was still rising when training stopped.
+- **Threshold trade-off:** raising the threshold trades recall for precision. Chosen on the 2024 labels, the F1-maximising threshold gives F1 0.65 (precision 0.67, recall 0.63) for the exponential model and 0.57 for the linear model. These are upper bounds, because the threshold was picked on the test set.
+
+![t-SNE of 16-dimensional hidden embeddings](results/figures/tsne_balanced_2024.png)
+
+*t-SNE of the 16-dimensional hidden layer for 2,500 fraud and 2,500 normal transactions from 2024 (raw features: 2022 sample). The exponential model's balanced plot is not shown because the run coloured it with labels from a different sample; notebook 01 contains the corrected code.*
+
+## Discussion
+
+**The graph-free baseline held its own.** The MLP reached a higher validation F1 (0.382) than any GATv2 variant, and its embeddings separate fraud from normal more cleanly in the t-SNE plots. On this data, the node features carry most of the signal. The most likely reason is graph sparsity: about 136,000 edges for 333,000 nodes is roughly 0.4 edges per transaction, so many nodes have no neighbours, and for those the GATv2 reduces to a model of the node's own features. The same-account, 7-day rule captures repeat behaviour within one account but not fraud rings that span accounts, which the dataset links through shared devices, IPs and emails.
+
+**Decay functions cannot yet be ranked.** The exponential model scored best among the GATv2 variants on validation, but it also trained for twice as many epochs, and no run reached early stopping. Linear and step were still improving at epoch 100. The comparison is therefore confounded by training length.
+
+**Recall-heavy by design.** The large positive weight pushes the model to flag anything suspicious: at threshold 0.5 it catches 87% of fraud with 28% precision. For post-authorisation review, where a missed fraud becomes a direct loss and a false alert costs only review time, this is a reasonable operating point, and the threshold curve shows how to move along the trade-off.
+
+**ROC-AUC flatters imbalanced problems.** A 0.975 ROC-AUC alongside an F1 of 0.42 is typical at a 1.7% positive rate. Precision-recall metrics such as AUPRC are the more informative summary here.
+
+## Limitations
+
+- **Single run, no seed.** Results come from one run without a fixed random seed, so their variance is unknown.
+- **Unequal training budgets.** The four models trained for 100 to 200 epochs, and none converged under early stopping.
+- **Incomplete test evaluation.** Only the exponential model was scored on 2024 at a fixed threshold; the MLP, linear and step models have validation scores only. AUPRC was not computed.
+- **Threshold chosen on test data.** The threshold sweeps used the 2024 labels; a fair operating point should be picked on 2023.
+- **No ablation of temporal decay.** There is no GATv2 run with constant edge weights, so the gain from temporal decay specifically is untested.
+- **Sparse, homogeneous graph.** Edges use only `account_id` within 7 days; device, IP and merchant links are unused.
+- **Synthetic data.** The dataset is generated, so real fraud may behave differently.
+- **One t-SNE plot mislabelled.** In the saved run, the exponential model's balanced t-SNE uses labels from another sample. The code is fixed in notebook 01 but not re-run.
+
+## Conclusion
+
+This project builds an end-to-end, inductive graph learning pipeline for payment fraud: a year-by-year transaction graph with temporal decay edge weights, a GATv2 classifier and a strict chronological evaluation. Trained on 2022, the exponential-decay GATv2 generalises to 2024 with ROC-AUC 0.975 and 86.8% fraud recall. A matched MLP baseline performs at least as well on validation, which shows that a sparse, account-only graph adds little beyond strong transaction features. The more useful lesson is that the value of a GNN for fraud depends on how the graph is built.
+
+## Future work
+
+- **Richer graphs:** add edges for shared devices, IP addresses, emails and merchants from the dataset's other files, or move to a heterogeneous graph with account, device and merchant nodes, to capture cross-account fraud rings.
+- **Fair comparison:** re-run every model with equal budgets and early stopping, over several seeds, and report mean and spread of test AUPRC, F1, precision and recall.
+- **Proper operating point:** choose the decision threshold on 2023 validation and report precision at fixed recall, such as 80%.
+- **Isolate temporal decay:** add a GATv2 with constant edge weights, and tune λ and the window length.
+- **Imbalance methods:** compare weighted BCE with focal loss and graph-aware oversampling such as GraphSMOTE.
+- **Temporal GNNs:** test models built for evolving graphs, such as TGN or TGAT, and mini-batch neighbour sampling for larger graphs.
+- **Strong tabular baselines:** add XGBoost or LightGBM on the same features.
+- **Explainability:** inspect attention weights or use GNNExplainer to show which neighbours drive a fraud prediction.
+
+## Quickstart
+
+### Google Colab (recommended)
+
+1. Open [`notebooks/01_gatv2_fraud_detection_walkthrough.ipynb`](notebooks/01_gatv2_fraud_detection_walkthrough.ipynb) in Colab and select a T4 GPU runtime (Runtime → Change runtime type).
+2. Create a Kaggle API token ([instructions](https://www.kaggle.com/docs/api)) and add `KAGGLE_USERNAME` and `KAGGLE_KEY` as Colab secrets (the key icon in the left sidebar).
+3. Run all cells. The first cell installs PyTorch Geometric, and the 40 MB dataset downloads automatically.
+
+### Local
+
+```bash
+git clone https://github.com/anvesh-lankala/Graph-Attention-Network-for-Credit-Card-Fraud-Detection.git
+cd Graph-Attention-Network-for-Credit-Card-Fraud-Detection
+pip install -r requirements.txt     # install torch for your CUDA version first
+mkdir -p ~/.kaggle && cp /path/to/kaggle.json ~/.kaggle/
+jupyter notebook notebooks/01_gatv2_fraud_detection_walkthrough.ipynb
+```
+
+Skip the Colab secrets cell when running locally; the notebook downloads and unzips the dataset itself. The original runs used a Colab T4 GPU and a 16 GB SageMaker instance.
+
+## Citation
+
+If you use this code, please cite:
+
+```bibtex
+@misc{lankala2026gatfraud,
+  author       = {Lankala, Anvesh},
+  title        = {Graph Attention Network for Credit Card Fraud Detection},
+  year         = {2026},
+  publisher    = {GitHub},
+  howpublished = {\url{https://github.com/anvesh-lankala/Graph-Attention-Network-for-Credit-Card-Fraud-Detection}}
+}
+```
+
+## References
+
+1. T. N. Kipf and M. Welling, "Semi-Supervised Classification with Graph Convolutional Networks," *ICLR*, 2017.
+2. P. Veličković, G. Cucurull, A. Casanova, A. Romero, P. Liò and Y. Bengio, "Graph Attention Networks," *ICLR*, 2018.
+3. S. Brody, U. Alon and E. Yahav, "How Attentive are Graph Attention Networks?" *ICLR*, 2022.
+4. M. Fey and J. E. Lenssen, "Fast Graph Representation Learning with PyTorch Geometric," *ICLR Workshop on Representation Learning on Graphs and Manifolds*, 2019.
+5. L. van der Maaten and G. Hinton, "Visualizing Data using t-SNE," *Journal of Machine Learning Research*, 9, 2579–2605, 2008.
+6. D. Cheng, Y. Zou, S. Xiang and C. Jiang, "Graph Neural Networks for Financial Fraud Detection: A Review," [arXiv:2411.05815](https://arxiv.org/abs/2411.05815), 2024.
+7. S. Nefedov, "Fraud Detection: 1M Transactions, 7 Fraud Types," [Kaggle dataset](https://www.kaggle.com/datasets/sergionefedov/fraud-detection-1m-transactions-7-fraud-types), 2024.
+
+## License
+
+Released under the [MIT License](LICENSE).
