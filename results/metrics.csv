@@ -1,0 +1,5 @@
+model,epochs_run,best_val_f1_at_0.5,test_roc_auc,test_precision_at_0.5,test_recall_at_0.5,test_f1_at_0.5,test_f1_threshold_tuned_on_test,tuned_threshold
+gatv2_exponential,200,0.363,0.9754,0.2791,0.8683,0.4224,0.6498,0.901
+gatv2_linear,100,0.293,,,,,0.57,0.852
+gatv2_step,100,0.314,,,,,,
+mlp_no_graph,150,0.382,,,,,,
